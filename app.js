@@ -1,11 +1,19 @@
 /*
- * ExamGuard Main Application Logic
- * Supports Junior (Class 1-5), School (Class 6-12), and CS Student modes
- * with Teacher Studio, Proctor Reports, and sandboxed JS Coding Test Runner.
+ * Exam-Shield Main Application Logic (v2)
+ * Includes:
+ *   - Quick Security Patch: custom in-app confirm modal (no native confirm() blur),
+ *     auto-save & resume interrupted exam, typing-burst anomaly detector, SHA-256 Teacher PIN lock
+ *   - AI Webcam & Audio Proctoring: face count / no-face / dark-camera / mic noise + violation snapshots
+ *   - Supabase Cloud Backend integration with graceful Local Mode fallback
  */
 (() => {
   const STORAGE_EXAMS = "examguard_exams_v1";
   const STORAGE_REPORTS = "examguard_reports_v1";
+  const STORAGE_ATTEMPT = "examguard_active_attempt_v1";
+  const STORAGE_PIN_HASH = "examguard_teacher_pin_hash_v1";
+  const DEFAULT_PIN = "1234";
+
+  const cloud = new window.CloudBackend();
 
   const state = {
     exams: [],
@@ -16,11 +24,17 @@
     selectedExam: null,
     activeAttempt: null,
     proctor: null,
+    aiMonitor: null,
     timerHandle: null,
     camTimerHandle: null,
     webcamEnabled: false,
+    micEnabled: false,
     draftQuestions: [],
-    lastResultReport: null
+    lastResultReport: null,
+    teacherUnlocked: false,
+    pendingProtectedView: null,
+    lastInputLen: {},
+    confirmResolver: null
   };
 
   // ==================== HELPERS ====================
@@ -49,18 +63,12 @@
   }
 
   function formatClock(iso) {
-    const d = new Date(iso);
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
   function formatDateTime(iso) {
-    const d = new Date(iso);
-    return d.toLocaleString([], {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit"
+    return new Date(iso).toLocaleString([], {
+      day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit"
     });
   }
 
@@ -82,10 +90,44 @@
     el.className = `toast ${kind}`;
     el.textContent = msg;
     box.appendChild(el);
-    setTimeout(() => el.remove(), 3200);
+    setTimeout(() => el.remove(), 3400);
   }
 
-  // ==================== STORAGE ====================
+  async function sha256Hex(text) {
+    const raw = `examshield:${text}`;
+    if (window.crypto && window.crypto.subtle) {
+      const buf = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw));
+      return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    // Simple deterministic fallback for insecure non-localhost origins
+    let h = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `fnv-${(h >>> 0).toString(16)}`;
+  }
+
+  function showConfirm(title, message, okText = "Confirm") {
+    return new Promise((resolve) => {
+      state.confirmResolver = resolve;
+      $("confirmTitle").textContent = title;
+      $("confirmMessage").textContent = message;
+      $("confirmOkBtn").textContent = okText;
+      $("confirmModal").classList.remove("hidden");
+    });
+  }
+
+  function resolveConfirm(answer) {
+    $("confirmModal").classList.add("hidden");
+    if (state.confirmResolver) {
+      const fn = state.confirmResolver;
+      state.confirmResolver = null;
+      fn(answer);
+    }
+  }
+
+  // ==================== STORAGE & AUTO-SAVE ====================
   function loadData() {
     try {
       const savedExams = JSON.parse(localStorage.getItem(STORAGE_EXAMS));
@@ -93,7 +135,6 @@
     } catch {
       state.exams = structuredClone(window.DEFAULT_EXAMS);
     }
-
     try {
       const savedReports = JSON.parse(localStorage.getItem(STORAGE_REPORTS));
       state.reports = Array.isArray(savedReports) ? savedReports : [];
@@ -112,14 +153,128 @@
     updateStats();
   }
 
+  function persistActiveAttempt() {
+    if (!state.activeAttempt) return;
+    try {
+      const pState = state.proctor ? state.proctor.getState() : { strikes: 0, incidents: [] };
+      const lightIncidents = pState.incidents.slice(0, 30).map((i) => ({
+        ...i,
+        // Avoid blowing up localStorage quota with giant base64 arrays during live ticks
+        snapshot: i.snapshot && i.snapshot.length < 28000 ? i.snapshot : null
+      }));
+      localStorage.setItem(
+        STORAGE_ATTEMPT,
+        JSON.stringify({
+          student: state.student,
+          exam: state.activeAttempt.exam,
+          questions: state.activeAttempt.questions,
+          answers: state.activeAttempt.answers,
+          marked: state.activeAttempt.marked,
+          currentIndex: state.activeAttempt.currentIndex,
+          startedAt: state.activeAttempt.startedAt,
+          remainingSecs: state.activeAttempt.remainingSecs,
+          strikes: pState.strikes,
+          incidents: lightIncidents,
+          savedAt: new Date().toISOString()
+        })
+      );
+    } catch {
+      // Ignore quota errors cleanly
+    }
+  }
+
+  function clearSavedAttempt() {
+    localStorage.removeItem(STORAGE_ATTEMPT);
+    renderResumeBanner();
+  }
+
+  function getSavedAttempt() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_ATTEMPT));
+      if (raw && raw.exam && Array.isArray(raw.questions) && raw.remainingSecs > 0) return raw;
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function renderResumeBanner() {
+    const saved = getSavedAttempt();
+    const banner = $("resumeBanner");
+    if (!saved || state.activeAttempt) {
+      banner.classList.add("hidden");
+      return;
+    }
+    $("resumeBannerText").textContent =
+      `${saved.student.name} (${saved.student.roll}) — "${saved.exam.title}" • ${formatTime(saved.remainingSecs)} remaining • ${saved.strikes || 0} strikes`;
+    banner.classList.remove("hidden");
+  }
+
   function updateStats() {
     $("statExamsCount").textContent = state.exams.length;
     $("statSubmissionsCount").textContent = state.reports.length;
     $("reportsCountBadge").textContent = state.reports.length;
   }
 
+  function updateCloudPill() {
+    const pill = $("cloudStatusPill");
+    if (cloud.connected) {
+      pill.className = "cloud-pill online";
+      pill.textContent = "☁️ Cloud Live";
+    } else if (cloud.isConfigured()) {
+      pill.className = "cloud-pill";
+      pill.textContent = "⚠️ Cloud Offline";
+    } else {
+      pill.className = "cloud-pill";
+      pill.textContent = "💾 Local Mode";
+    }
+    if (cloud.config) {
+      $("sbUrlInput").value = cloud.config.url || "";
+      $("sbKeyInput").value = cloud.config.anonKey || "";
+    }
+  }
+
+  // ==================== TEACHER ACCESS GATE ====================
+  function requestProtectedView(viewName) {
+    if (state.teacherUnlocked || (cloud.connected && cloud.session)) {
+      switchView(viewName);
+      return;
+    }
+    state.pendingProtectedView = viewName;
+    $("teacherAuthError").classList.add("hidden");
+    $("teacherPinInput").value = "";
+    $("teacherAuthModal").classList.remove("hidden");
+    setTimeout(() => $("teacherPinInput").focus(), 60);
+  }
+
+  async function verifyLocalPin() {
+    const entered = $("teacherPinInput").value.trim();
+    if (!entered) {
+      $("teacherAuthError").textContent = "Please enter the Teacher PIN.";
+      $("teacherAuthError").classList.remove("hidden");
+      return;
+    }
+    const storedHash = localStorage.getItem(STORAGE_PIN_HASH) || (await sha256Hex(DEFAULT_PIN));
+    const enteredHash = await sha256Hex(entered);
+    if (enteredHash === storedHash) {
+      state.teacherUnlocked = true;
+      $("teacherAuthModal").classList.add("hidden");
+      toast("🔓 Teacher access unlocked.", "success");
+      if (state.pendingProtectedView) switchView(state.pendingProtectedView);
+      state.pendingProtectedView = null;
+    } else {
+      $("teacherAuthError").textContent = "Incorrect PIN. (Default demo PIN is 1234)";
+      $("teacherAuthError").classList.remove("hidden");
+    }
+  }
+
   // ==================== NAVIGATION ====================
   function switchView(name) {
+    if ((name === "teacher" || name === "reports") && !state.teacherUnlocked && !(cloud.connected && cloud.session)) {
+      requestProtectedView(name);
+      return;
+    }
+
     state.currentView = name;
     document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
     const target = $(`view-${name}`);
@@ -137,9 +292,29 @@
       $("privacyShield").classList.add("hidden");
     }
 
-    if (name === "lobby") renderLobby();
-    if (name === "teacher") renderTeacherExams();
-    if (name === "reports") renderReports();
+    if (name === "lobby") {
+      renderLobby();
+      renderResumeBanner();
+    }
+    if (name === "teacher") {
+      renderTeacherExams();
+      updateCloudPill();
+    }
+    if (name === "reports") {
+      renderReports();
+      if (cloud.connected && cloud.session) {
+        cloud.fetchTeacherReports().then((cloudReps) => {
+          if (cloudReps && cloudReps.length) {
+            const existingIds = new Set(state.reports.map((r) => r.id));
+            cloudReps.forEach((cr) => {
+              if (!existingIds.has(cr.id)) state.reports.push(cr);
+            });
+            state.reports.sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt));
+            renderReports();
+          }
+        });
+      }
+    }
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -171,7 +346,6 @@
           }
         };
       `;
-
       const blob = new Blob([workerSource], { type: "application/javascript" });
       const url = URL.createObjectURL(blob);
       const worker = new Worker(url);
@@ -228,7 +402,7 @@
             <div>
               <div class="exam-card-top">
                 <span class="pill ${modePillClass(ex.mode)}">${modeLabel(ex.mode)}</span>
-                <span class="code-tag">${esc(ex.code)}</span>
+                <span class="code-tag">${esc(ex.code)}${ex.source === "cloud" ? " ☁️" : ""}</span>
               </div>
               <h3>${esc(ex.title)}</h3>
               <p>${esc(ex.description || "Proctored online exam with anti-cheat lockdown.")}</p>
@@ -283,6 +457,7 @@
 
     state.selectedExam = exam;
     state.webcamEnabled = false;
+    state.micEnabled = false;
 
     const pill = $("precheckModePill");
     pill.className = `pill ${modePillClass(exam.mode)}`;
@@ -297,68 +472,95 @@
 
     $("acceptRulesCheck").checked = false;
     $("enableWebcamCheck").checked = false;
+    $("enableMicCheck").checked = false;
     $("precheckCamBox").classList.add("hidden");
     $("webcamStatusIcon").textContent = "○";
     $("webcamStatusText").textContent = "Optional";
     $("launchExamBtn").disabled = true;
 
-    if (state.proctor) {
-      state.proctor.stopCamera();
-    }
+    if (state.proctor) state.proctor.stopCamera();
     state.proctor = new window.ProctorEngine({ maxStrikes: exam.maxStrikes });
 
     switchView("precheck");
   }
 
   // ==================== VIEW 3: SECURE EXAM ROOM ====================
-  async function launchSecureExam() {
-    const exam = state.selectedExam;
+  async function launchSecureExam(resumedAttempt = null) {
+    const exam = resumedAttempt ? resumedAttempt.exam : state.selectedExam;
     if (!exam) return;
+    state.selectedExam = exam;
 
-    // Prepare shuffled questions & options copy
-    let qs = structuredClone(exam.questions);
-    if (exam.shuffleQuestions) qs = shuffle(qs);
+    if (resumedAttempt) {
+      state.student = resumedAttempt.student;
+      state.activeAttempt = {
+        exam,
+        questions: resumedAttempt.questions,
+        answers: resumedAttempt.answers || {},
+        marked: resumedAttempt.marked || {},
+        codeEval: {},
+        currentIndex: resumedAttempt.currentIndex || 0,
+        startedAt: resumedAttempt.startedAt || Date.now(),
+        remainingSecs: resumedAttempt.remainingSecs
+      };
+      state.proctor = new window.ProctorEngine({ maxStrikes: exam.maxStrikes });
+    } else {
+      let qs = structuredClone(exam.questions);
+      if (exam.shuffleQuestions) qs = shuffle(qs);
+      qs = qs.map((q) => {
+        if (q.type === "mcq" && exam.shuffleOptions && Array.isArray(q.options)) {
+          const indexed = q.options.map((text, idx) => ({ text, isCorrect: idx === q.correctIndex }));
+          const mixed = shuffle(indexed);
+          return {
+            ...q,
+            options: mixed.map((m) => m.text),
+            correctIndex: mixed.findIndex((m) => m.isCorrect)
+          };
+        }
+        return q;
+      });
 
-    qs = qs.map((q) => {
-      if (q.type === "mcq" && exam.shuffleOptions && Array.isArray(q.options)) {
-        const indexed = q.options.map((text, idx) => ({ text, isCorrect: idx === q.correctIndex }));
-        const mixed = shuffle(indexed);
-        return {
-          ...q,
-          options: mixed.map((m) => m.text),
-          correctIndex: mixed.findIndex((m) => m.isCorrect)
-        };
+      const answers = {};
+      qs.forEach((q) => {
+        if (q.type === "code") answers[q.id] = q.starterCode || "";
+      });
+
+      state.activeAttempt = {
+        exam,
+        questions: qs,
+        answers,
+        marked: {},
+        codeEval: {},
+        currentIndex: 0,
+        startedAt: Date.now(),
+        remainingSecs: exam.durationMins * 60
+      };
+    }
+
+    // Wire Proctor + AI snapshot hook
+    if (state.aiMonitor) state.aiMonitor.stop();
+    state.aiMonitor = new window.AIProctorMonitor({
+      videoEl: $("examCamVideo"),
+      onStatus: (st) => {
+        const badge = $("aiCamStatus");
+        badge.className = `ai-cam-status ${st.level}`;
+        badge.textContent = st.label;
+      },
+      onAnomaly: (inc) => {
+        if (state.proctor) state.proctor.recordExternalIncident(inc);
       }
-      return q;
     });
 
-    const answers = {};
-    const marked = {};
-    const codeEval = {};
-    qs.forEach((q) => {
-      if (q.type === "code") answers[q.id] = q.starterCode || "";
-    });
-
-    state.activeAttempt = {
-      exam,
-      questions: qs,
-      answers,
-      marked,
-      codeEval,
-      currentIndex: 0,
-      startedAt: Date.now(),
-      remainingSecs: exam.durationMins * 60
-    };
-
-    // Configure Proctor Engine callbacks
     state.proctor.maxStrikes = exam.maxStrikes;
+    state.proctor.captureSnapshot = () => (state.webcamEnabled && state.aiMonitor ? state.aiMonitor.captureSnapshot() : null);
     state.proctor.onWarning = (inc, pState) => {
       toast(`⚠️ ${inc.message}`, "warning");
       updateProctorHud(pState);
+      persistActiveAttempt();
     };
     state.proctor.onViolation = (inc, pState) => {
       toast(`🚨 Strike ${pState.strikes}/${pState.maxStrikes}: ${inc.message}`, "danger");
       updateProctorHud(pState);
+      persistActiveAttempt();
     };
     state.proctor.onPause = (inc, pState) => {
       $("shieldTitle").textContent = "Exam Paused — Security Alert";
@@ -377,27 +579,42 @@
     $("examHudStudent").textContent = `${state.student.name} • ${state.student.roll}`;
     buildWatermark();
 
-    // Fullscreen + start listeners
     await state.proctor.requestFullscreen();
     state.proctor.start();
 
-    // Webcam PIP
+    if (resumedAttempt) {
+      state.proctor.restoreState(resumedAttempt.strikes, resumedAttempt.incidents);
+      state.proctor.recordExternalIncident({
+        type: "PAGE_RELOAD_DETECTED",
+        message: "Student resumed exam after page refresh/interruption.",
+        severity: "warning",
+        penalty: 6
+      });
+    }
+
+    // Start AI webcam + optional mic monitor
     if (state.webcamEnabled && state.proctor.mediaStream) {
       $("proctorCamPip").classList.remove("hidden");
       state.proctor.attachCameraStream($("examCamVideo"));
+      state.aiMonitor.start($("examCamVideo"), { enableAudio: state.micEnabled });
       clearInterval(state.camTimerHandle);
       state.camTimerHandle = setInterval(() => {
         $("camPipTime").textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       }, 1000);
     } else {
       $("proctorCamPip").classList.add("hidden");
+      if (state.micEnabled) {
+        state.aiMonitor.startAudioMonitor();
+      }
     }
 
+    state.lastInputLen = {};
     updateProctorHud(state.proctor.getState());
     renderQuestion();
     renderPalette();
+    persistActiveAttempt();
     startTimer();
-    toast("🛡️ Secure Exam Mode active. Copy-paste & right-click are locked.", "success");
+    toast(resumedAttempt ? "↩ Resumed your auto-saved exam!" : "🛡️ Secure Exam Mode active (AI & Auto-Save ON).", "success");
   }
 
   function buildWatermark() {
@@ -416,6 +633,8 @@
       el.textContent = formatTime(r);
       el.classList.toggle("warn", r <= 120 && r > 30);
       el.classList.toggle("crit", r <= 30);
+
+      if (r % 5 === 0) persistActiveAttempt();
 
       if (r <= 0) {
         clearInterval(state.timerHandle);
@@ -442,12 +661,26 @@
       .map(
         (i) => `
           <div class="inc-mini">
-            <strong>${esc(i.type.replace(/_/g, " "))}</strong> — ${esc(i.message)}
+            <strong>${esc(i.type.replace(/_/g, " "))}${i.snapshot ? " 📸" : ""}</strong> — ${esc(i.message)}
             <span>${formatClock(i.timestamp)}</span>
           </div>
         `
       )
       .join("");
+  }
+
+  function checkTypingBurst(qId, newValue) {
+    const prevLen = state.lastInputLen[qId] ?? newValue.length;
+    const delta = newValue.length - prevLen;
+    state.lastInputLen[qId] = newValue.length;
+    if (delta > 45 && state.proctor) {
+      state.proctor.recordExternalIncident({
+        type: "TYPING_BURST_ANOMALY",
+        message: `Unusual sudden text insertion (+${delta} chars at once) detected.`,
+        severity: "strike",
+        penalty: 12
+      });
+    }
   }
 
   function isAnswered(q) {
@@ -476,6 +709,7 @@
         att.currentIndex = Number(btn.dataset.palIdx);
         renderQuestion();
         renderPalette();
+        persistActiveAttempt();
       });
     });
   }
@@ -483,16 +717,13 @@
   function renderQuestion() {
     const att = state.activeAttempt;
     const q = att.questions[att.currentIndex];
-    const stage = $("questionStage");
-    stage.classList.toggle("junior-mode", att.exam.mode === "junior");
+    $("questionStage").classList.toggle("junior-mode", att.exam.mode === "junior");
 
     $("qBadgeNumber").textContent = `Question ${att.currentIndex + 1} of ${att.questions.length}`;
     $("qBadgeType").textContent = q.type === "mcq" ? "MCQ" : q.type === "short" ? "SHORT ANSWER" : "CS CODING";
     $("qBadgeMarks").textContent = `${q.marks || 10} pts`;
 
-    const audioBtn = $("btnReadAloud");
-    audioBtn.classList.toggle("hidden", !(att.exam.allowAudio && "speechSynthesis" in window));
-
+    $("btnReadAloud").classList.toggle("hidden", !(att.exam.allowAudio && "speechSynthesis" in window));
     const markBtn = $("btnMarkReview");
     const isMarked = Boolean(att.marked[q.id]);
     markBtn.classList.toggle("is-marked", isMarked);
@@ -527,36 +758,41 @@
           att.answers[q.id] = Number(btn.dataset.optIdx);
           renderQuestion();
           renderPalette();
+          persistActiveAttempt();
         });
       });
     } else if (q.type === "short") {
       const text = typeof saved === "string" ? saved : "";
+      state.lastInputLen[q.id] = text.length;
       const words = text.trim() ? text.trim().split(/\s+/).length : 0;
       body.innerHTML = `
         ${q.emoji ? `<div class="q-emoji">${esc(q.emoji)}</div>` : ""}
         <p class="q-prompt">${esc(q.prompt)}</p>
-        <textarea id="shortAnsInput" class="answer-textarea" placeholder="Type your answer here (paste is strictly blocked)..." spellcheck="true">${esc(text)}</textarea>
+        <textarea id="shortAnsInput" class="answer-textarea" placeholder="Type your answer here (paste & bot-burst are blocked)..." spellcheck="true">${esc(text)}</textarea>
         <div class="anti-paste-note">
-          <span>🔒 Clipboard paste, cut, copy &amp; drop are disabled</span>
-          <span id="shortWordCount">${words} words</span>
+          <span>🔒 Clipboard paste, cut, copy, drop &amp; burst-typing blocked</span>
+          <span id="shortWordCount">${words} words • Auto-saved</span>
         </div>
       `;
       const ta = $("shortAnsInput");
       ta.addEventListener("input", () => {
+        checkTypingBurst(q.id, ta.value);
         att.answers[q.id] = ta.value;
         const wc = ta.value.trim() ? ta.value.trim().split(/\s+/).length : 0;
-        $("shortWordCount").textContent = `${wc} words`;
+        $("shortWordCount").textContent = `${wc} words • Auto-saved`;
         renderPalette();
+        persistActiveAttempt();
       });
     } else if (q.type === "code") {
       const code = typeof saved === "string" ? saved : q.starterCode || "";
+      state.lastInputLen[q.id] = code.length;
       const evalState = att.codeEval[q.id];
       body.innerHTML = `
         <p class="q-prompt">${esc(q.prompt)}</p>
         <div class="code-editor-shell">
           <div class="code-editor-bar">
             <span>💻 JavaScript Editor • Function: <code>${esc(q.fnName || "solve")}</code></span>
-            <span>🔒 Paste Blocked</span>
+            <span>🔒 Paste &amp; Burst Blocked</span>
           </div>
           <textarea id="codeEditorInput" class="code-editor-area" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off">${esc(code)}</textarea>
           <div class="code-actions">
@@ -573,8 +809,10 @@
       `;
       const ed = $("codeEditorInput");
       ed.addEventListener("input", () => {
+        checkTypingBurst(q.id, ed.value);
         att.answers[q.id] = ed.value;
         renderPalette();
+        persistActiveAttempt();
       });
       ed.addEventListener("keydown", (e) => {
         if (e.key === "Tab") {
@@ -583,15 +821,18 @@
           const end = ed.selectionEnd;
           ed.value = ed.value.substring(0, start) + "  " + ed.value.substring(end);
           ed.selectionStart = ed.selectionEnd = start + 2;
+          state.lastInputLen[q.id] = ed.value.length;
           att.answers[q.id] = ed.value;
         }
       });
       $("btnResetCode").addEventListener("click", () => {
         ed.value = q.starterCode || "";
+        state.lastInputLen[q.id] = ed.value.length;
         att.answers[q.id] = ed.value;
         delete att.codeEval[q.id];
         $("codeTestOutput").classList.add("hidden");
         renderPalette();
+        persistActiveAttempt();
       });
       $("btnRunTests").addEventListener("click", async () => {
         const out = $("codeTestOutput");
@@ -605,9 +846,7 @@
   }
 
   function renderCodeEvalHtml(res) {
-    if (!res.ok) {
-      return `<div class="test-row fail"><span>Error</span><span>${esc(res.error)}</span></div>`;
-    }
+    if (!res.ok) return `<div class="test-row fail"><span>Error</span><span>${esc(res.error)}</span></div>`;
     const passed = res.results.filter((r) => r.passed).length;
     return `
       <div><strong>Test Cases: ${passed} / ${res.results.length} Passed</strong></div>
@@ -629,14 +868,15 @@
     if (!state.activeAttempt) return;
     clearInterval(state.timerHandle);
     clearInterval(state.camTimerHandle);
+    if (state.aiMonitor) state.aiMonitor.stop();
     if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 
     const att = state.activeAttempt;
     const pState = state.proctor.getState();
     state.proctor.stop();
+    clearSavedAttempt();
 
     const timeTakenSecs = Math.max(1, Math.round((Date.now() - att.startedAt) / 1000));
-
     let earned = 0;
     let total = 0;
     let answeredCount = 0;
@@ -659,9 +899,11 @@
           status: correct ? "correct" : "wrong",
           pts,
           marks,
-          detail: attempted
-            ? `Your answer: ${q.options[ans]} | Correct: ${q.options[q.correctIndex]}`
-            : `Not answered | Correct: ${q.options[q.correctIndex]}`
+          detail: q.correctIndex !== undefined
+            ? (attempted
+              ? `Your answer: ${q.options[ans]} | Correct: ${q.options[q.correctIndex]}`
+              : `Not answered | Correct: ${q.options[q.correctIndex]}`)
+            : "Submitted for server-side grading."
         });
       } else if (q.type === "short") {
         const text = (ans || "").trim();
@@ -669,9 +911,8 @@
         const keywords = Array.isArray(q.keywords) ? q.keywords : [];
         let pts = 0;
         let detail = "";
-        if (!text) {
-          detail = "Not answered.";
-        } else if (keywords.length) {
+        if (!text) detail = "Not answered.";
+        else if (keywords.length) {
           const lower = text.toLowerCase();
           const matched = keywords.filter((k) => lower.includes(k.toLowerCase()));
           const ratio = Math.min(1, matched.length / Math.max(1, Math.ceil(keywords.length * 0.5)));
@@ -682,14 +923,7 @@
           detail = "Saved for teacher review.";
         }
         earned += pts;
-        review.push({
-          prompt: q.prompt,
-          type: "Short Answer",
-          status: pts >= marks * 0.8 ? "correct" : pts > 0 ? "partial" : "wrong",
-          pts,
-          marks,
-          detail
-        });
+        review.push({ prompt: q.prompt, type: "Short Answer", status: pts >= marks * 0.8 ? "correct" : pts > 0 ? "partial" : "wrong", pts, marks, detail });
       } else if (q.type === "code") {
         const code = (ans || "").trim();
         if (code && code !== (q.starterCode || "").trim()) answeredCount++;
@@ -704,14 +938,7 @@
           detail = res.error || "Code did not run.";
         }
         earned += pts;
-        review.push({
-          prompt: q.prompt,
-          type: "Coding",
-          status: pts === marks ? "correct" : pts > 0 ? "partial" : "wrong",
-          pts,
-          marks,
-          detail
-        });
+        review.push({ prompt: q.prompt, type: "Coding", status: pts === marks ? "correct" : pts > 0 ? "partial" : "wrong", pts, marks, detail });
       }
     }
 
@@ -719,6 +946,7 @@
     const report = {
       id: `rep-${Date.now()}`,
       examId: att.exam.id,
+      cloudExamId: att.exam.source === "cloud" ? att.exam.id : null,
       examTitle: att.exam.title,
       examCode: att.exam.code,
       mode: att.exam.mode,
@@ -744,6 +972,13 @@
     saveReports();
     state.activeAttempt = null;
     state.lastResultReport = report;
+
+    if (cloud.connected && report.cloudExamId) {
+      cloud.uploadSubmission(report).then((res) => {
+        if (res.ok) toast("☁️ Report & violation evidence synced to Supabase!", "success");
+      });
+    }
+
     showResultReport(report);
   }
 
@@ -789,13 +1024,35 @@
         .map(
           (i) => `
           <div class="timeline-item">
-            <strong>${i.severity === "strike" ? "🚨 STRIKE" : "⚠️ WARNING"} — ${esc(i.type.replace(/_/g, " "))}</strong>
+            <strong>${i.severity === "strike" ? "🚨 STRIKE" : "⚠️ WARNING"} — ${esc(i.type.replace(/_/g, " "))}${i.snapshot ? " 📸" : ""}</strong>
             <div>${esc(i.message)}</div>
             <span>${formatClock(i.timestamp)} • Integrity penalty: -${i.penalty || 0}%</span>
           </div>
         `
         )
         .join("");
+    }
+
+    // Render Violation Evidence Snapshots
+    const snaps = (rep.incidents || []).filter((i) => i.snapshot);
+    const snapSection = $("resultSnapshotSection");
+    if (snaps.length) {
+      snapSection.classList.remove("hidden");
+      $("resultSnapshotGallery").innerHTML = snaps
+        .map(
+          (s) => `
+          <div class="snap-card">
+            <img src="${s.snapshot}" alt="Violation snapshot ${esc(s.type)}" />
+            <div class="snap-meta">
+              <strong>${esc(s.type.replace(/_/g, " "))}</strong>
+              <span class="muted">${formatClock(s.timestamp)}</span>
+            </div>
+          </div>
+        `
+        )
+        .join("");
+    } else {
+      snapSection.classList.add("hidden");
     }
 
     $("resultReviewList").innerHTML = (rep.review || [])
@@ -809,7 +1066,14 @@
       )
       .join("");
 
-    switchView("result");
+    // Allow result screen right after submit without forcing Teacher PIN on the candidate
+    state.currentView = "result";
+    document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+    $("view-result").classList.add("active");
+    document.body.classList.remove("exam-active");
+    $("watermarkOverlay").classList.add("hidden");
+    $("privacyShield").classList.add("hidden");
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   // ==================== VIEW 5: TEACHER STUDIO ====================
@@ -908,13 +1172,14 @@
             : r.integrity >= 80
             ? "Clean"
             : "Flagged";
+        const snapCount = (r.incidents || []).filter((i) => i.snapshot).length;
         return `
           <tr>
             <td><strong>${esc(r.studentName)}</strong><br><span class="muted xs">${esc(r.studentRoll)}</span></td>
             <td>${esc(r.examTitle)}<br><span class="code-tag">${esc(r.examCode)}</span></td>
             <td><strong>${r.percent}%</strong> (${r.scoreEarned}/${r.scoreTotal})</td>
             <td><strong>${r.integrity}%</strong></td>
-            <td>${r.violationsCount} (${r.strikes}/${r.maxStrikes} strikes)</td>
+            <td>${r.violationsCount} (${r.strikes}/${r.maxStrikes})${snapCount ? ` • 📸 ${snapCount}` : ""}</td>
             <td><span class="pill ${badgeClass}">${badgeText}</span></td>
             <td class="xs muted">${formatDateTime(r.submittedAt)}</td>
             <td><button class="btn btn-soft btn-sm" data-open-rep="${esc(r.id)}">Audit Log</button></td>
@@ -933,11 +1198,139 @@
 
   // ==================== WIRE EVENTS ====================
   function bindEvents() {
+    // Confirm Modal
+    $("confirmCancelBtn").addEventListener("click", () => resolveConfirm(false));
+    $("confirmOkBtn").addEventListener("click", () => resolveConfirm(true));
+    $("confirmModal").addEventListener("click", (e) => {
+      if (e.target === $("confirmModal")) resolveConfirm(false);
+    });
+
     // Nav
     document.querySelectorAll(".nav-btn[data-view]").forEach((b) => {
       b.addEventListener("click", () => switchView(b.dataset.view));
     });
     $("brandHome").addEventListener("click", () => switchView("lobby"));
+    $("cloudStatusPill").addEventListener("click", () => switchView("teacher"));
+
+    // Auto-Save Resume Banner
+    $("btnResumeSavedAttempt").addEventListener("click", () => {
+      const saved = getSavedAttempt();
+      if (saved) launchSecureExam(saved);
+    });
+    $("btnDiscardSavedAttempt").addEventListener("click", async () => {
+      const ok = await showConfirm("Discard Saved Exam?", "Your interrupted attempt progress will be permanently deleted.", "Discard");
+      if (ok) {
+        clearSavedAttempt();
+        toast("Saved session discarded.", "warning");
+      }
+    });
+
+    // Teacher Auth Modal
+    $("closeTeacherAuthModal").addEventListener("click", () => $("teacherAuthModal").classList.add("hidden"));
+    $("teacherAuthModal").querySelectorAll("[data-auth-tab]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        $("teacherAuthModal").querySelectorAll("[data-auth-tab]").forEach((t) => t.classList.remove("active"));
+        tab.classList.add("active");
+        const mode = tab.dataset.authTab;
+        $("authTabPin").classList.toggle("hidden", mode !== "pin");
+        $("authTabCloud").classList.toggle("hidden", mode !== "cloud");
+        $("teacherAuthError").classList.add("hidden");
+      });
+    });
+    $("btnUnlockWithPin").addEventListener("click", verifyLocalPin);
+    $("teacherPinInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") verifyLocalPin();
+    });
+    $("btnUnlockWithCloud").addEventListener("click", async () => {
+      const email = $("cloudEmailInput").value.trim();
+      const pass = $("cloudPasswordInput").value;
+      const res = await cloud.signInTeacher(email, pass);
+      if (!res.ok) {
+        $("teacherAuthError").textContent = res.error;
+        $("teacherAuthError").classList.remove("hidden");
+        return;
+      }
+      if (!res.session.profile || res.session.profile.role !== "teacher") {
+        cloud.signOut();
+        $("teacherAuthError").textContent = "This account does not have role = 'teacher' in profiles.";
+        $("teacherAuthError").classList.remove("hidden");
+        return;
+      }
+      state.teacherUnlocked = true;
+      $("teacherAuthModal").classList.add("hidden");
+      toast(`☁️ Signed in as ${res.session.profile.full_name}`, "success");
+      if (state.pendingProtectedView) switchView(state.pendingProtectedView);
+      state.pendingProtectedView = null;
+    });
+    $("btnLockTeacher").addEventListener("click", () => {
+      state.teacherUnlocked = false;
+      cloud.signOut();
+      toast("🔒 Teacher Studio locked.", "warning");
+      switchView("lobby");
+    });
+
+    // Update Teacher PIN
+    $("btnUpdatePin").addEventListener("click", async () => {
+      const np = $("newTeacherPin").value.trim();
+      if (np.length < 4 || np.length > 8) {
+        toast("PIN must be 4 to 8 characters.", "warning");
+        return;
+      }
+      localStorage.setItem(STORAGE_PIN_HASH, await sha256Hex(np));
+      $("newTeacherPin").value = "";
+      toast("🔐 Teacher PIN updated securely (SHA-256).", "success");
+    });
+
+    // Supabase Cloud Settings
+    $("btnSaveSupabase").addEventListener("click", async () => {
+      const url = $("sbUrlInput").value.trim();
+      const key = $("sbKeyInput").value.trim();
+      const saved = cloud.saveConfig(url, key);
+      if (!saved.ok) {
+        $("sbStatusMsg").textContent = saved.error;
+        toast(saved.error, "danger");
+        return;
+      }
+      if (saved.mode === "local") {
+        $("sbStatusMsg").textContent = "Switched back to Local Mode.";
+        updateCloudPill();
+        return;
+      }
+      $("sbStatusMsg").textContent = "Testing connection...";
+      const test = await cloud.testConnection();
+      updateCloudPill();
+      if (test.ok) {
+        $("sbStatusMsg").textContent = "✅ Connected to Supabase! You can sync exams and sign in as teacher.";
+        toast("☁️ Supabase connected!", "success");
+      } else {
+        $("sbStatusMsg").textContent = `❌ ${test.error}`;
+        toast("Supabase connection failed.", "danger");
+      }
+    });
+    $("btnSyncCloudExams").addEventListener("click", async () => {
+      if (!cloud.connected) {
+        toast("Connect Supabase first.", "warning");
+        return;
+      }
+      const cloudExams = await cloud.fetchPublishedExams();
+      if (!cloudExams || !cloudExams.length) {
+        toast("No published cloud exams found yet.", "warning");
+        return;
+      }
+      const locals = state.exams.filter((e) => e.source !== "cloud");
+      state.exams = [...cloudExams, ...locals];
+      saveExams();
+      renderTeacherExams();
+      toast(`☁️ Synced ${cloudExams.length} exam(s) from Supabase!`, "success");
+    });
+    $("btnClearSupabase").addEventListener("click", () => {
+      cloud.saveConfig("", "");
+      $("sbUrlInput").value = "";
+      $("sbKeyInput").value = "";
+      $("sbStatusMsg").textContent = "Switched to Local Mode.";
+      updateCloudPill();
+      toast("Switched to Local Mode.", "warning");
+    });
 
     // Filter chips
     $("examFilterChips").querySelectorAll(".chip").forEach((chip) => {
@@ -979,11 +1372,9 @@
       if (state.proctor) state.proctor.stopCamera();
       switchView("lobby");
     });
-
     $("acceptRulesCheck").addEventListener("change", (e) => {
       $("launchExamBtn").disabled = !e.target.checked;
     });
-
     $("enableWebcamCheck").addEventListener("change", async (e) => {
       const box = $("precheckCamBox");
       if (e.target.checked) {
@@ -992,9 +1383,9 @@
         const res = await state.proctor.startCamera($("precheckVideo"));
         if (res.ok) {
           state.webcamEnabled = true;
-          $("precheckCamMsg").textContent = "Camera Live (Local Only)";
+          $("precheckCamMsg").textContent = "AI Proctor Camera Ready";
           $("webcamStatusIcon").textContent = "✓";
-          $("webcamStatusText").textContent = "Live";
+          $("webcamStatusText").textContent = "AI Live";
         } else {
           state.webcamEnabled = false;
           e.target.checked = false;
@@ -1011,8 +1402,10 @@
         $("webcamStatusText").textContent = "Optional";
       }
     });
-
-    $("launchExamBtn").addEventListener("click", launchSecureExam);
+    $("enableMicCheck").addEventListener("change", (e) => {
+      state.micEnabled = e.target.checked;
+    });
+    $("launchExamBtn").addEventListener("click", () => launchSecureExam(null));
 
     // Privacy shield resume
     $("resumeExamBtn").addEventListener("click", async () => {
@@ -1020,26 +1413,23 @@
       $("privacyShield").classList.add("hidden");
     });
 
-    // Exam controls
+    // Exam controls (using custom in-app modal — zero native confirm() blur!)
     $("btnReadAloud").addEventListener("click", () => {
       if (!state.activeAttempt || !("speechSynthesis" in window)) return;
       const q = state.activeAttempt.questions[state.activeAttempt.currentIndex];
       window.speechSynthesis.cancel();
       let speech = q.prompt;
-      if (q.type === "mcq") {
-        speech += " Options are: " + q.options.map((o, i) => `Option ${i + 1}: ${o}`).join(". ");
-      }
+      if (q.type === "mcq") speech += " Options are: " + q.options.map((o, i) => `Option ${i + 1}: ${o}`).join(". ");
       window.speechSynthesis.speak(new SpeechSynthesisUtterance(speech));
     });
-
     $("btnMarkReview").addEventListener("click", () => {
       const att = state.activeAttempt;
       const q = att.questions[att.currentIndex];
       att.marked[q.id] = !att.marked[q.id];
       renderQuestion();
       renderPalette();
+      persistActiveAttempt();
     });
-
     $("btnClearResponse").addEventListener("click", () => {
       const att = state.activeAttempt;
       const q = att.questions[att.currentIndex];
@@ -1047,37 +1437,34 @@
       else delete att.answers[q.id];
       renderQuestion();
       renderPalette();
+      persistActiveAttempt();
     });
-
     $("btnPrevQ").addEventListener("click", () => {
       if (state.activeAttempt.currentIndex > 0) {
         state.activeAttempt.currentIndex -= 1;
         renderQuestion();
         renderPalette();
+        persistActiveAttempt();
       }
     });
-
-    $("btnNextQ").addEventListener("click", () => {
+    $("btnNextQ").addEventListener("click", async () => {
       const att = state.activeAttempt;
       if (att.currentIndex < att.questions.length - 1) {
         att.currentIndex += 1;
         renderQuestion();
         renderPalette();
+        persistActiveAttempt();
       } else {
-        if (confirm("You reached the last question. Submit your exam now?")) {
-          finalizeExam("SUBMITTED_CLEAN");
-        }
+        const ok = await showConfirm("Submit Exam?", "You have reached the last question. Do you want to finish and submit now?", "Submit Exam");
+        if (ok) finalizeExam("SUBMITTED_CLEAN");
       }
     });
-
-    $("btnSubmitExam").addEventListener("click", () => {
-      if (confirm("Are you sure you want to finish and submit your exam?")) {
-        finalizeExam("SUBMITTED_CLEAN");
-      }
+    $("btnSubmitExam").addEventListener("click", async () => {
+      const ok = await showConfirm("Finish & Submit Exam?", "Once submitted, you cannot change your answers.", "Finish & Submit");
+      if (ok) finalizeExam("SUBMITTED_CLEAN");
     });
-
     $("btnToggleLockInfo").addEventListener("click", () => {
-      toast("Active Shields: Copy/Cut/Paste OFF • Right-Click OFF • Fullscreen & Tab Monitor ON", "success");
+      toast("Active Shields: Copy/Paste OFF • Burst-Typing Detection ON • Auto-Save ON • AI Cam Ready", "success");
     });
 
     // Result actions
@@ -1092,21 +1479,17 @@
       $("tShortFields").classList.toggle("hidden", t !== "short");
       $("tCodeFields").classList.toggle("hidden", t !== "code");
     });
-
     $("btnAddDraftQ").addEventListener("click", () => {
       const type = $("tQType").value;
       const prompt = $("tQPrompt").value.trim();
       const marks = Math.max(1, Number($("tQMarks").value) || 10);
       const emoji = $("tQEmoji").value.trim();
-
       if (!prompt) {
         toast("Enter question text first.", "warning");
         return;
       }
-
       const q = { id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, type, prompt, marks };
       if (emoji) q.emoji = emoji;
-
       if (type === "mcq") {
         const opts = [0, 1, 2, 3].map((i) => $(`tOpt${i}`).value.trim()).filter(Boolean);
         if (opts.length < 2) {
@@ -1128,7 +1511,6 @@
           return;
         }
       }
-
       state.draftQuestions.push(q);
       $("tQPrompt").value = "";
       $("tQEmoji").value = "";
@@ -1140,15 +1522,8 @@
     $("btnPublishExam").addEventListener("click", () => {
       const title = $("tExamTitle").value.trim();
       const code = ($("tExamCode").value.trim() || `EX${Math.floor(100 + Math.random() * 899)}`).toUpperCase();
-      if (!title) {
-        toast("Please enter an Exam Title.", "warning");
-        return;
-      }
-      if (!state.draftQuestions.length) {
-        toast("Add at least 1 question before publishing.", "warning");
-        return;
-      }
-
+      if (!title) { toast("Please enter an Exam Title.", "warning"); return; }
+      if (!state.draftQuestions.length) { toast("Add at least 1 question before publishing.", "warning"); return; }
       const newExam = {
         id: `exam-${Date.now()}`,
         code,
@@ -1162,7 +1537,6 @@
         description: $("tExamDesc").value.trim() || "Custom proctored exam created in Teacher Studio.",
         questions: state.draftQuestions.slice()
       };
-
       state.exams.unshift(newExam);
       saveExams();
       state.draftQuestions = [];
@@ -1177,7 +1551,6 @@
     $("btnExportExamsJson").addEventListener("click", () => {
       downloadFile("examguard-exams.json", JSON.stringify(state.exams, null, 2), "application/json");
     });
-
     $("importExamsInput").addEventListener("change", (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
@@ -1197,9 +1570,9 @@
       reader.readAsText(file);
       e.target.value = "";
     });
-
-    $("btnResetDemoData").addEventListener("click", () => {
-      if (!confirm("Reset all exams back to default Class 1, Class 10, and CS demos?")) return;
+    $("btnResetDemoData").addEventListener("click", async () => {
+      const ok = await showConfirm("Reset Demo Exams?", "This restores the default Class 1, Class 10, and CS exams.", "Reset");
+      if (!ok) return;
       state.exams = structuredClone(window.DEFAULT_EXAMS);
       saveExams();
       renderTeacherExams();
@@ -1208,10 +1581,7 @@
 
     // Reports export/clear
     $("btnExportCsv").addEventListener("click", () => {
-      if (!state.reports.length) {
-        toast("No reports to export.", "warning");
-        return;
-      }
+      if (!state.reports.length) { toast("No reports to export.", "warning"); return; }
       const header = ["Student", "Roll", "Exam", "Code", "Percent", "Score", "Total", "Integrity", "Violations", "Strikes", "Status", "SubmittedAt"];
       const rows = state.reports.map((r) =>
         [
@@ -1222,9 +1592,9 @@
       );
       downloadFile("examguard-proctor-reports.csv", [header.join(","), ...rows].join("\n"), "text/csv");
     });
-
-    $("btnClearReports").addEventListener("click", () => {
-      if (!confirm("Clear all saved proctor reports?")) return;
+    $("btnClearReports").addEventListener("click", async () => {
+      const ok = await showConfirm("Clear All Reports?", "All locally saved student audit reports will be deleted.", "Clear All");
+      if (!ok) return;
       state.reports = [];
       saveReports();
       renderReports();
@@ -1255,4 +1625,17 @@
   loadData();
   bindEvents();
   renderLobby();
+  renderResumeBanner();
+  updateCloudPill();
+  cloud.readyPromise.then(async () => {
+    updateCloudPill();
+    if (cloud.connected) {
+      const cloudExams = await cloud.fetchPublishedExams();
+      if (cloudExams && cloudExams.length) {
+        const locals = state.exams.filter((e) => e.source !== "cloud");
+        state.exams = [...cloudExams, ...locals];
+        renderLobby();
+      }
+    }
+  });
 })();

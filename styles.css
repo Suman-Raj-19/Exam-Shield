@@ -143,6 +143,39 @@ html, body {
   border-radius: 99px;
 }
 
+.cloud-pill {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.cloud-pill.online {
+  background: var(--emerald-soft);
+  border-color: #a7f3d0;
+  color: var(--emerald);
+}
+
+/* ==================== RESUME BANNER ==================== */
+.resume-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  background: var(--amber-soft);
+  border: 1.5px solid #fcd34d;
+  color: #78350f;
+  padding: 14px 18px;
+  border-radius: 14px;
+  margin-bottom: 18px;
+  box-shadow: var(--shadow-sm);
+}
+.resume-banner p { margin: 2px 0 0; }
+
 /* ==================== MAIN / VIEWS ==================== */
 .app-main {
   max-width: 1240px;
@@ -237,6 +270,8 @@ html, body {
 
 input[type="text"],
 input[type="number"],
+input[type="password"],
+input[type="email"],
 select,
 textarea {
   width: 100%;
@@ -852,6 +887,35 @@ body.exam-active .protected-zone {
   display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #ef4444; margin-right: 4px;
 }
 .cam-pip video { width: 100%; display: block; transform: scaleX(-1); }
+.ai-cam-status {
+  padding: 5px 8px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-align: center;
+  letter-spacing: 0.02em;
+}
+.ai-cam-status.ok { background: #064e3b; color: #a7f3d0; }
+.ai-cam-status.warn { background: #78350f; color: #fde68a; }
+.ai-cam-status.danger { background: #7f1d1d; color: #fecaca; }
+
+.snapshot-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+  gap: 12px;
+}
+.snap-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+.snap-card img { width: 100%; display: block; aspect-ratio: 16/9; object-fit: cover; background: #0f172a; }
+.snap-meta { padding: 7px 9px; font-size: 0.72rem; }
+.snap-meta strong { display: block; color: var(--danger); }
+
+.teacher-side-stack { display: flex; flex-direction: column; gap: 16px; }
+.modal-sm { max-width: 440px; }
+.auth-tabs { display: flex; gap: 8px; margin-bottom: 14px; }
 
 /* ==================== PRIVACY SHIELD OVERLAY ==================== */
 .privacy-shield {

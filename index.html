@@ -57,6 +57,7 @@
         <button class="nav-btn nav-btn-outline" id="openMettlGuideBtn">
           Mettl & Security Guide
         </button>
+        <span id="cloudStatusPill" class="cloud-pill local" title="Click to configure Supabase Cloud">💾 Local Mode</span>
       </nav>
     </div>
   </header>
@@ -64,6 +65,18 @@
   <main id="appMain" class="app-main">
     <!-- ==================== VIEW 1: STUDENT LOBBY ==================== -->
     <section id="view-lobby" class="view active">
+      <!-- Auto-Save Resume Banner (shown only if an interrupted exam exists) -->
+      <div id="resumeBanner" class="resume-banner hidden">
+        <div>
+          <strong>⏸ Interrupted Exam Found</strong>
+          <p id="resumeBannerText" class="small muted">You have an unsaved exam session ready to resume.</p>
+        </div>
+        <div class="btn-group">
+          <button id="btnDiscardSavedAttempt" class="btn btn-ghost btn-sm">Discard</button>
+          <button id="btnResumeSavedAttempt" class="btn btn-primary btn-sm">Resume Exam →</button>
+        </div>
+      </div>
+
       <div class="hero-card">
         <div class="hero-copy">
           <div class="pill-row">
@@ -218,9 +231,13 @@
               <div class="webcam-toggle-box">
                 <label class="switch-row">
                   <input type="checkbox" id="enableWebcamCheck" />
-                  <span>Enable live webcam proctoring preview (like Mettl AI cam)</span>
+                  <span>Enable AI webcam proctoring (face count + violation snapshots)</span>
                 </label>
-                <p class="muted xs">Camera video stays 100% inside your browser — nothing is uploaded anywhere.</p>
+                <label class="switch-row mt-8">
+                  <input type="checkbox" id="enableMicCheck" />
+                  <span>Enable microphone noise monitor (flags loud talking)</span>
+                </label>
+                <p class="muted xs">AI detection &amp; snapshots run 100% inside your browser; cloud upload only happens if Supabase is connected.</p>
                 <div id="precheckCamBox" class="precheck-cam-box hidden">
                   <video id="precheckVideo" autoplay playsinline muted></video>
                   <span id="precheckCamMsg" class="cam-badge">Initializing camera...</span>
@@ -350,10 +367,11 @@
       <!-- Optional Floating Webcam PIP -->
       <div id="proctorCamPip" class="cam-pip hidden">
         <div class="cam-pip-head">
-          <span class="live-dot-sm"></span> PROCTOR CAM
+          <span><i class="live-dot-sm"></i> AI CAM</span>
           <span id="camPipTime" class="xs muted">LIVE</span>
         </div>
         <video id="examCamVideo" autoplay playsinline muted></video>
+        <div id="aiCamStatus" class="ai-cam-status ok">🤖 Initializing AI...</div>
       </div>
     </section>
 
@@ -404,6 +422,12 @@
             <h3>Question Review</h3>
             <div id="resultReviewList" class="review-list"></div>
           </div>
+        </div>
+
+        <div id="resultSnapshotSection" class="panel-card mb-12 hidden">
+          <h3>📸 Captured Violation Evidence Snapshots</h3>
+          <p class="muted small mb-12">Auto-captured from the candidate webcam at the exact moment a violation or AI anomaly occurred.</p>
+          <div id="resultSnapshotGallery" class="snapshot-gallery"></div>
         </div>
 
         <div class="result-actions">
@@ -550,11 +574,44 @@
           <button id="btnPublishExam" class="btn btn-primary btn-lg btn-block mt-12">Publish Exam to Lobby</button>
         </div>
 
-        <!-- Existing Exams List -->
-        <div class="panel-card">
-          <h3>Published Exams</h3>
-          <p class="muted small mb-12">Click an exam code to copy it for students.</p>
-          <div id="teacherExamsList" class="teacher-exam-list"></div>
+        <!-- Existing Exams List + Security / Cloud Panels -->
+        <div class="teacher-side-stack">
+          <div class="panel-card">
+            <div class="t-exam-head mb-12">
+              <h3 style="margin:0">Published Exams</h3>
+              <button id="btnLockTeacher" class="btn btn-ghost btn-sm" title="Lock Teacher Studio">🔒 Lock</button>
+            </div>
+            <p class="muted small mb-12">Click an exam code to copy it for students.</p>
+            <div id="teacherExamsList" class="teacher-exam-list"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>🔐 Teacher PIN Settings</h3>
+            <p class="muted small mb-12">Protects Teacher Studio &amp; Proctor Reports in Local Mode (default PIN: <code>1234</code>, stored as SHA-256 hash).</p>
+            <div class="form-row">
+              <div class="form-group"><input type="password" id="newTeacherPin" placeholder="New 4–8 digit PIN" maxlength="8" /></div>
+              <button id="btnUpdatePin" class="btn btn-secondary btn-sm" style="height:38px">Update PIN</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3>☁️ Supabase Cloud Backend</h3>
+            <p class="muted small mb-12">Connect your own dedicated Supabase project (after running <code>supabase/schema.sql</code>) to sync exams, teacher auth &amp; audit logs across devices.</p>
+            <div class="form-group">
+              <label for="sbUrlInput">Project URL</label>
+              <input type="text" id="sbUrlInput" placeholder="https://your-ref.supabase.co" autocomplete="off" />
+            </div>
+            <div class="form-group">
+              <label for="sbKeyInput">Publishable / Anon Key (Never service_role!)</label>
+              <input type="password" id="sbKeyInput" placeholder="eyJ... or sb_publishable_..." autocomplete="off" />
+            </div>
+            <div class="btn-group">
+              <button id="btnSaveSupabase" class="btn btn-primary btn-sm">Save &amp; Test</button>
+              <button id="btnSyncCloudExams" class="btn btn-secondary btn-sm">Sync Exams</button>
+              <button id="btnClearSupabase" class="btn btn-ghost btn-sm">Local Only</button>
+            </div>
+            <p id="sbStatusMsg" class="muted xs mt-8"></p>
+          </div>
         </div>
       </div>
     </section>
@@ -645,9 +702,61 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL: CUSTOM IN-APP CONFIRM ==================== -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-card modal-sm">
+      <h3 id="confirmTitle" style="margin:0 0 8px">Confirm Action</h3>
+      <p id="confirmMessage" class="muted small" style="margin:0 0 18px"></p>
+      <div class="btn-group" style="justify-content:flex-end">
+        <button id="confirmCancelBtn" class="btn btn-secondary btn-sm">Cancel</button>
+        <button id="confirmOkBtn" class="btn btn-primary btn-sm">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: TEACHER ACCESS GATE ==================== -->
+  <div id="teacherAuthModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="teacherAuthTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <div>
+          <span class="pill pill-indigo">Protected Area</span>
+          <h2 id="teacherAuthTitle">Teacher Access Required</h2>
+        </div>
+        <button id="closeTeacherAuthModal" class="icon-close" aria-label="Close">×</button>
+      </div>
+      <div class="auth-tabs">
+        <button type="button" class="chip active" data-auth-tab="pin">Local PIN</button>
+        <button type="button" class="chip" data-auth-tab="cloud">Supabase Login</button>
+      </div>
+      <div id="authTabPin">
+        <p class="muted small">Enter your Teacher PIN to open Teacher Studio or Proctor Reports. Default demo PIN: <strong>1234</strong></p>
+        <div class="form-group">
+          <label for="teacherPinInput">Teacher PIN</label>
+          <input type="password" id="teacherPinInput" placeholder="Enter PIN" maxlength="8" autocomplete="off" />
+        </div>
+        <button id="btnUnlockWithPin" class="btn btn-primary btn-block">Unlock with PIN</button>
+      </div>
+      <div id="authTabCloud" class="hidden">
+        <p class="muted small">Sign in with your Supabase teacher account (must have <code>role = 'teacher'</code> in <code>profiles</code>).</p>
+        <div class="form-group">
+          <label for="cloudEmailInput">Email</label>
+          <input type="email" id="cloudEmailInput" placeholder="teacher@school.edu" autocomplete="off" />
+        </div>
+        <div class="form-group">
+          <label for="cloudPasswordInput">Password</label>
+          <input type="password" id="cloudPasswordInput" placeholder="Password" autocomplete="off" />
+        </div>
+        <button id="btnUnlockWithCloud" class="btn btn-primary btn-block">Sign In with Supabase</button>
+      </div>
+      <p id="teacherAuthError" class="inline-error hidden"></p>
+    </div>
+  </div>
+
   <!-- Scripts -->
   <script src="questions.js"></script>
   <script src="proctor.js"></script>
+  <script src="ai-proctor.js"></script>
+  <script src="supabase-client.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

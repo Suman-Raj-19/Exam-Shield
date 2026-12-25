@@ -11,6 +11,7 @@ class ProctorEngine {
     this.onWarning = options.onWarning || (() => {});
     this.onAutoSubmit = options.onAutoSubmit || (() => {});
     this.onPause = options.onPause || (() => {});
+    this.captureSnapshot = options.captureSnapshot || (() => null);
 
     this.active = false;
     this.strikes = 0;
@@ -166,26 +167,29 @@ class ProctorEngine {
     this._recordStrike(type, message, 20, true);
   }
 
-  _recordMinor(type, message) {
+  _recordMinor(type, message, snapshot = null) {
     const incident = {
       type,
       message,
       severity: "warning",
       penalty: 4,
+      snapshot: snapshot || null,
       timestamp: new Date().toISOString()
     };
     this.incidents.unshift(incident);
     this.onWarning(incident, this.getState());
   }
 
-  _recordStrike(type, message, penalty = 15, shouldPause = false) {
+  _recordStrike(type, message, penalty = 15, shouldPause = false, snapshot = null) {
     this.strikes += 1;
+    const snap = snapshot !== null ? snapshot : this.captureSnapshot();
     const incident = {
       type,
       message,
       severity: "strike",
       strikeNumber: this.strikes,
       penalty,
+      snapshot: snap || null,
       timestamp: new Date().toISOString()
     };
     this.incidents.unshift(incident);
@@ -199,6 +203,29 @@ class ProctorEngine {
     if (shouldPause) {
       this.onPause(incident, this.getState());
     }
+  }
+
+  recordExternalIncident(inc) {
+    if (!this.active) return;
+    if (inc.severity === "strike") {
+      this._recordStrike(inc.type, inc.message, inc.penalty || 12, false, inc.snapshot || null);
+    } else {
+      const incident = {
+        type: inc.type,
+        message: inc.message,
+        severity: "warning",
+        penalty: inc.penalty || 6,
+        snapshot: inc.snapshot || null,
+        timestamp: inc.timestamp || new Date().toISOString()
+      };
+      this.incidents.unshift(incident);
+      this.onWarning(incident, this.getState());
+    }
+  }
+
+  restoreState(savedStrikes = 0, savedIncidents = []) {
+    this.strikes = Number(savedStrikes) || 0;
+    this.incidents = Array.isArray(savedIncidents) ? savedIncidents : [];
   }
 
   getIntegrityScore() {
