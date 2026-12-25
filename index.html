@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ExamGuard — Anti-Cheat Online Exam Platform (Class 1 to CS)</title>
+  <meta name="description" content="Mettl-style online exam platform with copy-paste blocking, fullscreen lock, tab-switch detection, webcam proctoring, adaptive modes for Class 1 to CS students, and Teacher Studio." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Dynamic Watermark Overlay (active during exam) -->
+  <div id="watermarkOverlay" class="watermark-overlay hidden" aria-hidden="true"></div>
+
+  <!-- Privacy Blur Shield (triggered on PrintScreen / focus loss) -->
+  <div id="privacyShield" class="privacy-shield hidden" aria-live="assertive">
+    <div class="shield-card">
+      <div class="shield-icon">🔒</div>
+      <h2 id="shieldTitle">Exam Paused — Security Alert</h2>
+      <p id="shieldMessage">You exited fullscreen or switched away from the exam window. This event has been logged in the proctor report.</p>
+      <div class="shield-meta">
+        <span>Strikes: <strong id="shieldStrikeCount">0 / 3</strong></span>
+        <span>Integrity: <strong id="shieldIntegrity">100%</strong></span>
+      </div>
+      <button id="resumeExamBtn" class="btn btn-primary btn-lg">Return to Fullscreen & Resume</button>
+    </div>
+  </div>
+
+  <!-- Anti-Cheat Toast Notification -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- Top Navigation (hidden inside active exam) -->
+  <header id="appHeader" class="app-header">
+    <div class="header-inner">
+      <div class="brand" id="brandHome" role="button" tabindex="0">
+        <div class="brand-logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <span class="brand-name">ExamGuard</span>
+          <span class="brand-tag">PROCTORED EXAM SUITE</span>
+        </div>
+      </div>
+
+      <nav class="main-nav" aria-label="Primary Navigation">
+        <button class="nav-btn active" data-view="lobby">
+          <span class="nav-dot"></span> Student Lobby
+        </button>
+        <button class="nav-btn" data-view="teacher">
+          Teacher Studio
+        </button>
+        <button class="nav-btn" data-view="reports">
+          Proctor Reports <span id="reportsCountBadge" class="nav-badge">0</span>
+        </button>
+        <button class="nav-btn nav-btn-outline" id="openMettlGuideBtn">
+          Mettl & Security Guide
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="appMain" class="app-main">
+    <!-- ==================== VIEW 1: STUDENT LOBBY ==================== -->
+    <section id="view-lobby" class="view active">
+      <div class="hero-card">
+        <div class="hero-copy">
+          <div class="pill-row">
+            <span class="pill pill-indigo">Class 1 → CS / College</span>
+            <span class="pill pill-emerald">Copy-Paste Blocked</span>
+            <span class="pill pill-amber">Fullscreen Lockdown</span>
+          </div>
+          <h1>Fair, distraction-free online exams for every student.</h1>
+          <p class="hero-sub">
+            Built like an assessment platform inspired by <strong>Mercer | Mettl</strong> — featuring
+            real-time copy/cut/paste blocking, right-click &amp; shortcut lock, tab-switch tracking,
+            dynamic watermarking, coding test runner, and optional webcam proctoring.
+          </p>
+          <div class="hero-stats">
+            <div class="stat-item">
+              <strong id="statExamsCount">3</strong>
+              <span>Ready Exams</span>
+            </div>
+            <div class="stat-item">
+              <strong>9+</strong>
+              <span>Anti-Cheat Guards</span>
+            </div>
+            <div class="stat-item">
+              <strong id="statSubmissionsCount">0</strong>
+              <span>Audit Reports</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="student-entry-card">
+          <h3>Student Check-In</h3>
+          <p class="muted small">Enter your details to start any exam or join with a teacher code.</p>
+          <div class="form-group">
+            <label for="studentName">Student Full Name</label>
+            <input type="text" id="studentName" placeholder="e.g., Aarav Sharma" maxlength="60" autocomplete="off" />
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="studentRoll">Roll No / Student ID</label>
+              <input type="text" id="studentRoll" placeholder="e.g., CS-2026-042" maxlength="30" autocomplete="off" />
+            </div>
+            <div class="form-group">
+              <label for="studentGrade">Class / Level</label>
+              <select id="studentGrade">
+                <option value="all">All Levels</option>
+                <option value="junior">Class 1 – 5 (Junior)</option>
+                <option value="school">Class 6 – 12 (School)</option>
+                <option value="cs">College / CS Student</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="joinCodeInput">Have an Exam Code? (Optional)</label>
+            <div class="input-with-btn">
+              <input type="text" id="joinCodeInput" placeholder="e.g., CS101" maxlength="12" autocomplete="off" />
+              <button id="joinByCodeBtn" class="btn btn-primary">Join</button>
+            </div>
+          </div>
+          <p id="lobbyError" class="inline-error hidden"></p>
+        </div>
+      </div>
+
+      <!-- Filter Bar -->
+      <div class="section-header">
+        <div>
+          <h2>Available Exams</h2>
+          <p class="muted small">Pick an exam matching your class level. Each exam runs inside a locked anti-cheat environment.</p>
+        </div>
+        <div class="filter-chips" id="examFilterChips">
+          <button class="chip active" data-filter="all">All Exams</button>
+          <button class="chip" data-filter="junior">Class 1–5 (Junior)</button>
+          <button class="chip" data-filter="school">Class 6–12 (School)</button>
+          <button class="chip" data-filter="cs">College / CS</button>
+        </div>
+      </div>
+
+      <div id="examGrid" class="exam-grid"></div>
+
+      <!-- Security Overview Strip -->
+      <div class="security-strip">
+        <h3>Active Anti-Cheat Protections</h3>
+        <div class="security-grid">
+          <div class="sec-feature">
+            <span class="sec-ico">🚫</span>
+            <div>
+              <strong>Copy / Cut / Paste Lock</strong>
+              <p>Blocks clipboard actions, drag-drop, right-click, and programmatic paste events.</p>
+            </div>
+          </div>
+          <div class="sec-feature">
+            <span class="sec-ico">⌨️</span>
+            <div>
+              <strong>Shortcut &amp; DevTools Shield</strong>
+              <p>Intercepts Ctrl/Cmd+C/V/X/A/S/P/U, F12, Inspect, and PrintScreen blur shield.</p>
+            </div>
+          </div>
+          <div class="sec-feature">
+            <span class="sec-ico">🖥️</span>
+            <div>
+              <strong>Fullscreen &amp; Tab Monitor</strong>
+              <p>Enforces fullscreen mode and logs every tab switch or window blur with timestamp.</p>
+            </div>
+          </div>
+          <div class="sec-feature">
+            <span class="sec-ico">🎯</span>
+            <div>
+              <strong>Shuffle &amp; Watermark</strong>
+              <p>Randomizes questions/options per student and stamps dynamic Roll ID watermark.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: PRE-EXAM SYSTEM CHECK ==================== -->
+    <section id="view-precheck" class="view">
+      <div class="precheck-wrap">
+        <button class="btn btn-ghost btn-sm" id="backToLobbyFromPrecheck">← Back to Lobby</button>
+        <div class="precheck-card">
+          <div class="precheck-head">
+            <span id="precheckModePill" class="pill pill-indigo">CS Mode</span>
+            <h2 id="precheckTitle">Exam Title</h2>
+            <p id="precheckMeta" class="muted">Duration • Questions • Max Strikes</p>
+          </div>
+
+          <div class="precheck-student-bar">
+            <div>
+              <span class="label-xs">Candidate</span>
+              <strong id="precheckStudentName">—</strong>
+            </div>
+            <div>
+              <span class="label-xs">Roll / ID</span>
+              <strong id="precheckStudentRoll">—</strong>
+            </div>
+            <div>
+              <span class="label-xs">Exam Code</span>
+              <strong id="precheckExamCode">—</strong>
+            </div>
+          </div>
+
+          <div class="precheck-grid">
+            <div class="check-panel">
+              <h3>Security Readiness Check</h3>
+              <ul class="check-list">
+                <li><span class="check-ok">✓</span> Copy, Cut, Paste &amp; Drag-Drop Blocking <strong>Armed</strong></li>
+                <li><span class="check-ok">✓</span> Right-Click &amp; Shortcut Guard (Ctrl+C/V/F12) <strong>Armed</strong></li>
+                <li><span class="check-ok">✓</span> Fullscreen Lockdown &amp; Tab-Switch Detector <strong>Armed</strong></li>
+                <li><span class="check-ok">✓</span> Dynamic Student Watermark Overlay <strong>Ready</strong></li>
+                <li><span class="check-ok" id="webcamStatusIcon">○</span> Live Webcam Proctoring: <strong id="webcamStatusText">Optional</strong></li>
+              </ul>
+
+              <div class="webcam-toggle-box">
+                <label class="switch-row">
+                  <input type="checkbox" id="enableWebcamCheck" />
+                  <span>Enable live webcam proctoring preview (like Mettl AI cam)</span>
+                </label>
+                <p class="muted xs">Camera video stays 100% inside your browser — nothing is uploaded anywhere.</p>
+                <div id="precheckCamBox" class="precheck-cam-box hidden">
+                  <video id="precheckVideo" autoplay playsinline muted></video>
+                  <span id="precheckCamMsg" class="cam-badge">Initializing camera...</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="rules-panel">
+              <h3>Exam Rules</h3>
+              <ol class="rules-list">
+                <li>Do <strong>not</strong> exit fullscreen, switch tabs, or open other apps.</li>
+                <li>Copy, paste, text selection, right-click, and developer shortcuts are disabled.</li>
+                <li>Every violation is recorded with an exact timestamp and reduces your <strong>Integrity Score</strong>.</li>
+                <li>Reaching <strong id="precheckMaxStrikes">3 strikes</strong> automatically submits your exam.</li>
+                <li>Questions and options may be shuffled uniquely for your attempt.</li>
+              </ol>
+
+              <label class="consent-box">
+                <input type="checkbox" id="acceptRulesCheck" />
+                <span>I understand the rules and agree to take this exam honestly under proctored monitoring.</span>
+              </label>
+
+              <button id="launchExamBtn" class="btn btn-primary btn-lg btn-block" disabled>
+                Enter Fullscreen &amp; Start Exam
+              </button>
+              <p class="muted xs center mt-8">Tip: Try pressing Ctrl+C, right-click, or switching tabs during the exam to test the anti-cheat shields!</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: SECURE EXAM ROOM ==================== -->
+    <section id="view-exam" class="view exam-room-view">
+      <!-- Exam Top HUD -->
+      <div class="exam-hud">
+        <div class="hud-left">
+          <span class="live-dot"></span>
+          <div>
+            <div class="hud-title" id="examHudTitle">Exam Title</div>
+            <div class="hud-sub" id="examHudStudent">Student • Roll ID</div>
+          </div>
+        </div>
+
+        <div class="hud-center">
+          <div class="hud-metric">
+            <span class="hud-label">TIME LEFT</span>
+            <strong id="examTimer" class="hud-timer">15:00</strong>
+          </div>
+          <div class="hud-divider"></div>
+          <div class="hud-metric">
+            <span class="hud-label">STRIKES</span>
+            <strong id="examStrikes" class="hud-strikes">0 / 3</strong>
+          </div>
+          <div class="hud-divider"></div>
+          <div class="hud-metric">
+            <span class="hud-label">INTEGRITY</span>
+            <strong id="examIntegrity" class="hud-integrity">100%</strong>
+          </div>
+        </div>
+
+        <div class="hud-right">
+          <button id="btnToggleLockInfo" class="btn btn-ghost btn-sm" title="Security Status">🛡️ Locked</button>
+          <button id="btnSubmitExam" class="btn btn-danger btn-sm">Finish &amp; Submit</button>
+        </div>
+      </div>
+
+      <!-- Exam Content Grid -->
+      <div class="exam-layout">
+        <!-- Main Question Stage -->
+        <div class="question-stage" id="questionStage">
+          <div class="question-meta-bar">
+            <div class="q-meta-left">
+              <span id="qBadgeNumber" class="q-num-badge">Question 1 of 5</span>
+              <span id="qBadgeType" class="pill pill-indigo">MCQ</span>
+              <span id="qBadgeMarks" class="pill pill-slate">10 pts</span>
+            </div>
+            <div class="q-meta-right">
+              <button id="btnReadAloud" class="btn btn-soft btn-sm hidden" title="Read Question Aloud">
+                🔊 Read Aloud
+              </button>
+              <button id="btnMarkReview" class="btn btn-outline-amber btn-sm">
+                ☆ Mark for Review
+              </button>
+            </div>
+          </div>
+
+          <div id="questionBody" class="question-body protected-zone"></div>
+
+          <div class="question-footer">
+            <button id="btnClearResponse" class="btn btn-ghost btn-sm">Clear Answer</button>
+            <div class="nav-arrows">
+              <button id="btnPrevQ" class="btn btn-secondary">← Previous</button>
+              <button id="btnNextQ" class="btn btn-primary">Save &amp; Next →</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Question Palette Sidebar -->
+        <aside class="exam-sidebar">
+          <div class="palette-card">
+            <h4>Question Palette</h4>
+            <div id="questionPalette" class="palette-grid"></div>
+            <div class="palette-legend">
+              <span><i class="leg leg-answered"></i> Answered</span>
+              <span><i class="leg leg-review"></i> Review</span>
+              <span><i class="leg leg-current"></i> Current</span>
+              <span><i class="leg leg-empty"></i> Pending</span>
+            </div>
+          </div>
+
+          <div class="guard-status-card">
+            <h4>Live Security Feed</h4>
+            <div class="guard-pills">
+              <span class="g-pill on">Copy OFF</span>
+              <span class="g-pill on">Paste OFF</span>
+              <span class="g-pill on">Right-Click OFF</span>
+              <span class="g-pill on">Fullscreen ON</span>
+            </div>
+            <div id="liveIncidentList" class="live-incidents">
+              <div class="muted xs">No violations detected. Keep it up!</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Optional Floating Webcam PIP -->
+      <div id="proctorCamPip" class="cam-pip hidden">
+        <div class="cam-pip-head">
+          <span class="live-dot-sm"></span> PROCTOR CAM
+          <span id="camPipTime" class="xs muted">LIVE</span>
+        </div>
+        <video id="examCamVideo" autoplay playsinline muted></video>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: RESULT & INTEGRITY REPORT ==================== -->
+    <section id="view-result" class="view">
+      <div class="result-wrap">
+        <div id="resultHeaderCard" class="result-hero">
+          <div>
+            <span id="resultStatusBadge" class="pill pill-emerald">Submitted Cleanly</span>
+            <h2 id="resultExamTitle">Exam Completed</h2>
+            <p id="resultStudentMeta" class="muted">Student • Roll ID • Timestamp</p>
+          </div>
+          <div class="result-score-ring">
+            <div class="score-big"><span id="resultPercent">0</span>%</div>
+            <div class="score-sub" id="resultMarksText">0 / 0 pts</div>
+          </div>
+        </div>
+
+        <div class="result-metrics-row">
+          <div class="metric-card">
+            <span class="muted small">Integrity Score</span>
+            <strong id="resIntegrity" class="metric-val emerald">100%</strong>
+            <div class="progress-bar"><div id="resIntegrityBar" class="progress-fill emerald" style="width:100%"></div></div>
+          </div>
+          <div class="metric-card">
+            <span class="muted small">Answered</span>
+            <strong id="resAnswered" class="metric-val">0 / 0</strong>
+            <span class="muted xs">Questions attempted</span>
+          </div>
+          <div class="metric-card">
+            <span class="muted small">Total Violations</span>
+            <strong id="resViolations" class="metric-val">0</strong>
+            <span id="resStrikeLimitNote" class="muted xs">Max allowed: 3</span>
+          </div>
+          <div class="metric-card">
+            <span class="muted small">Time Taken</span>
+            <strong id="resTimeTaken" class="metric-val">00:00</strong>
+            <span class="muted xs">Duration logged</span>
+          </div>
+        </div>
+
+        <div class="result-columns">
+          <div class="panel-card">
+            <h3>Proctor Incident Audit Log</h3>
+            <div id="resultIncidentLog" class="incident-timeline"></div>
+          </div>
+          <div class="panel-card">
+            <h3>Question Review</h3>
+            <div id="resultReviewList" class="review-list"></div>
+          </div>
+        </div>
+
+        <div class="result-actions">
+          <button id="btnPrintResult" class="btn btn-secondary">Print / Save PDF</button>
+          <button id="btnGoToReports" class="btn btn-outline-primary">View All Proctor Reports</button>
+          <button id="btnBackToLobbyAfterResult" class="btn btn-primary">Back to Student Lobby</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 5: TEACHER STUDIO ==================== -->
+    <section id="view-teacher" class="view">
+      <div class="section-header">
+        <div>
+          <h2>Teacher Studio</h2>
+          <p class="muted small">Create anti-cheat exams for Class 1 kids, School students, or CS coders. Share the Exam Code with students.</p>
+        </div>
+        <div class="btn-group">
+          <button id="btnExportExamsJson" class="btn btn-secondary btn-sm">Export JSON</button>
+          <label class="btn btn-secondary btn-sm file-btn">
+            Import JSON
+            <input type="file" id="importExamsInput" accept=".json" hidden />
+          </label>
+          <button id="btnResetDemoData" class="btn btn-ghost btn-sm">Reset Demos</button>
+        </div>
+      </div>
+
+      <div class="teacher-layout">
+        <!-- Builder Form -->
+        <div class="panel-card builder-card">
+          <h3>Create New Exam</h3>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="tExamTitle">Exam Title</label>
+              <input type="text" id="tExamTitle" placeholder="e.g., Python Basics Midterm" />
+            </div>
+            <div class="form-group">
+              <label for="tExamCode">Exam Code</label>
+              <input type="text" id="tExamCode" placeholder="e.g., PY202" maxlength="10" />
+            </div>
+          </div>
+          <div class="form-row-3">
+            <div class="form-group">
+              <label for="tExamMode">Student Level</label>
+              <select id="tExamMode">
+                <option value="junior">Class 1–5 (Junior)</option>
+                <option value="school">Class 6–12 (School)</option>
+                <option value="cs">College / CS Student</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="tExamDuration">Duration (mins)</label>
+              <input type="number" id="tExamDuration" value="10" min="1" max="180" />
+            </div>
+            <div class="form-group">
+              <label for="tExamStrikes">Max Strikes</label>
+              <input type="number" id="tExamStrikes" value="3" min="1" max="10" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="tExamDesc">Description</label>
+            <input type="text" id="tExamDesc" placeholder="Short instruction shown in Student Lobby" />
+          </div>
+          <div class="toggle-strip">
+            <label><input type="checkbox" id="tShuffleQ" checked /> Shuffle Questions</label>
+            <label><input type="checkbox" id="tShuffleOpt" checked /> Shuffle Options</label>
+            <label><input type="checkbox" id="tAllowAudio" /> Audio Read-Aloud</label>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="add-q-header">
+            <h4>Add Question</h4>
+            <select id="tQType" class="select-sm">
+              <option value="mcq">Multiple Choice (MCQ)</option>
+              <option value="short">Short Answer (Typed)</option>
+              <option value="code">CS Coding (JS Auto-Graded)</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="tQPrompt">Question Text</label>
+            <textarea id="tQPrompt" rows="2" placeholder="Write the question clearly..."></textarea>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="tQMarks">Marks</label>
+              <input type="number" id="tQMarks" value="10" min="1" max="100" />
+            </div>
+            <div class="form-group">
+              <label for="tQEmoji">Visual Emoji / Tag (Optional, great for Class 1–5)</label>
+              <input type="text" id="tQEmoji" placeholder="e.g., 🍎 or 💻" maxlength="8" />
+            </div>
+          </div>
+
+          <!-- MCQ Fields -->
+          <div id="tMcqFields">
+            <div class="form-row">
+              <div class="form-group"><label>Option A</label><input type="text" id="tOpt0" placeholder="Option A" /></div>
+              <div class="form-group"><label>Option B</label><input type="text" id="tOpt1" placeholder="Option B" /></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>Option C</label><input type="text" id="tOpt2" placeholder="Option C" /></div>
+              <div class="form-group"><label>Option D</label><input type="text" id="tOpt3" placeholder="Option D" /></div>
+            </div>
+            <div class="form-group">
+              <label for="tCorrectIdx">Correct Option</label>
+              <select id="tCorrectIdx">
+                <option value="0">Option A</option>
+                <option value="1">Option B</option>
+                <option value="2">Option C</option>
+                <option value="3">Option D</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Short Answer Fields -->
+          <div id="tShortFields" class="hidden">
+            <div class="form-group">
+              <label for="tShortKeywords">Expected Keywords (comma-separated, for auto-hint grading)</label>
+              <input type="text" id="tShortKeywords" placeholder="e.g., photosynthesis, sunlight, chlorophyll" />
+            </div>
+          </div>
+
+          <!-- Coding Fields -->
+          <div id="tCodeFields" class="hidden">
+            <div class="form-group">
+              <label for="tCodeStarter">Starter JavaScript Function</label>
+              <textarea id="tCodeStarter" rows="3" class="mono-input">function solve(a, b) {
+  // Return your answer
+  
+}</textarea>
+            </div>
+            <div class="form-group">
+              <label for="tCodeTests">Test Cases JSON (array of <code>{"args":[...],"expected":...}</code>)</label>
+              <textarea id="tCodeTests" rows="2" class="mono-input">[{"args":[2,3],"expected":5},{"args":[10,-4],"expected":6}]</textarea>
+            </div>
+          </div>
+
+          <button id="btnAddDraftQ" class="btn btn-secondary btn-block">+ Add Question to Exam</button>
+
+          <div id="draftQuestionsList" class="draft-q-list"></div>
+
+          <button id="btnPublishExam" class="btn btn-primary btn-lg btn-block mt-12">Publish Exam to Lobby</button>
+        </div>
+
+        <!-- Existing Exams List -->
+        <div class="panel-card">
+          <h3>Published Exams</h3>
+          <p class="muted small mb-12">Click an exam code to copy it for students.</p>
+          <div id="teacherExamsList" class="teacher-exam-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 6: PROCTOR REPORTS ==================== -->
+    <section id="view-reports" class="view">
+      <div class="section-header">
+        <div>
+          <h2>Proctor Reports &amp; Audit Logs</h2>
+          <p class="muted small">Inspect every student's score, integrity percentage, and exact cheating/violation timeline.</p>
+        </div>
+        <div class="btn-group">
+          <button id="btnExportCsv" class="btn btn-secondary btn-sm">Export CSV</button>
+          <button id="btnClearReports" class="btn btn-ghost btn-sm">Clear Reports</button>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Student</th>
+                <th>Exam</th>
+                <th>Score</th>
+                <th>Integrity</th>
+                <th>Violations</th>
+                <th>Status</th>
+                <th>Date</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="reportsTableBody"></tbody>
+          </table>
+        </div>
+        <div id="reportsEmptyState" class="empty-state hidden">
+          <div class="empty-ico">📊</div>
+          <h4>No exam submissions yet</h4>
+          <p class="muted small">Complete an exam from the Student Lobby to see live scores and proctor audit logs here.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== MODAL: METTL & SECURITY GUIDE ==================== -->
+  <div id="mettlModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mettlModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <span class="pill pill-indigo">Architecture Guide</span>
+          <h2 id="mettlModalTitle">What is Mercer | Mettl &amp; How ExamGuard Compares</h2>
+        </div>
+        <button id="closeMettlModal" class="icon-close" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <p><strong>Mercer | Mettl</strong> (often spelled "Mettl" / "Mettle") is a cloud-based <strong>online exam server + proctoring platform</strong>. Colleges and companies host exams on Mettl's servers, and students can also be asked to install the <strong>Mettl Secure Browser (MSB)</strong> desktop app for strict lockdown.</p>
+
+        <div class="compare-table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>Anti-Cheat Feature</th>
+                <th>This Web App (ExamGuard)</th>
+                <th>Mettl Server + MSB App</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>Copy / Cut / Paste / Drag Block</td><td class="ok">✓ Included</td><td class="ok">✓ Included</td></tr>
+              <tr><td>Right-Click &amp; Ctrl+C/V/F12 Lock</td><td class="ok">✓ Included</td><td class="ok">✓ Included</td></tr>
+              <tr><td>Fullscreen &amp; Tab-Switch Strike Log</td><td class="ok">✓ Included</td><td class="ok">✓ Included</td></tr>
+              <tr><td>Dynamic Roll-ID Watermark</td><td class="ok">✓ Included</td><td class="ok">✓ Included</td></tr>
+              <tr><td>Live Webcam Preview</td><td class="ok">✓ Included (local)</td><td class="ok">✓ AI + Human Proctor</td></tr>
+              <tr><td>OS-level Alt+Tab / Dual-Monitor Lock</td><td class="warn">Browser warning only</td><td class="ok">✓ Needs Desktop App</td></tr>
+              <tr><td>Central Server &amp; Cloud Database</td><td class="warn">localStorage demo</td><td class="ok">✓ Add Node/Supabase backend</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="next-step-box">
+          <strong>Want to make this 100% Mettl-level for real schools?</strong>
+          <ul>
+            <li><strong>Step 1 (Server):</strong> Connect Supabase / Node.js + Postgres for login, server-side timer, and saved audit logs.</li>
+            <li><strong>Step 2 (AI Proctor):</strong> Add MediaPipe / TensorFlow.js face detection for "multiple faces" or "looking away" alerts.</li>
+            <li><strong>Step 3 (Secure Browser App):</strong> Wrap this exact web app inside <strong>Electron / Tauri Kiosk Mode</strong> (or Android Lock Task Mode) to block OS Alt+Tab, screenshots, and virtual machines.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scripts -->
+  <script src="questions.js"></script>
+  <script src="proctor.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
